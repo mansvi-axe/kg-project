@@ -685,6 +685,18 @@ function SupervisorHomeProductionTracking({ supervisorEmail, onSummaryCounts }: 
     fetchBackendMachines().then(rows => setActiveMachines(rows.filter(machine => machine.status === 'Active'))).catch(() => setActiveMachines([]));
   }, [supervisorEmail]);
 
+  // Keep the Supervisor Machine dropdown unique by the exact label shown to the user.
+  // This is intentionally scoped to this screen; the shared backend machine list is unchanged.
+  const uniqueActiveMachines = useMemo(() => {
+    const seenLabels = new Set<string>();
+    return activeMachines.filter(machine => {
+      const label = `${machine.name} - ${machine.displayName || machine.machineNumber}`.trim().toLowerCase();
+      if (seenLabels.has(label)) return false;
+      seenLabels.add(label);
+      return true;
+    });
+  }, [activeMachines]);
+
   const actual = Number(form.actualQty || 0);
   const rejected = Number(form.rejectedQty || 0);
   const good = Math.max(0, actual - rejected);
@@ -741,7 +753,7 @@ function SupervisorHomeProductionTracking({ supervisorEmail, onSummaryCounts }: 
           <Field label="Production Date"><input type="date" value={form.productionDate} onChange={e => setForm({ ...form, productionDate: e.target.value })} required /></Field>
           <Field label="Shift"><select value={form.shift} onChange={e => setForm({ ...form, shift: e.target.value })}><option>Morning</option><option>Evening</option></select></Field>
           <Field label="Employee Name"><input list="employee-name-suggestions" value={form.employeeName} onChange={e => setForm({ ...form, employeeName: e.target.value })} placeholder="Enter employee name" required /><datalist id="employee-name-suggestions">{Array.from(new Set(savedRecords.map(row => String(row.Employee_Name || row.EmployeeName || '').trim()).filter(Boolean))).map(name => <option key={name} value={name} />)}</datalist></Field>
-          <Field label="Machine"><input list="machine-name-options" value={form.machineSearch} placeholder="Search or select machine" required onChange={e => { const value = e.target.value; const normalized = value.trim().toLowerCase(); const match = activeMachines.find(m => m.name.toLowerCase() === normalized || (m.displayName || '').toLowerCase() === normalized || `${m.name} - ${m.displayName || m.machineNumber}`.toLowerCase() === normalized); setForm(current => ({ ...current, machineSearch: value, machine: match?.id || '', production: match?.machineNumber || '', partNumber: match?.serialNumber || '' })); }} /><datalist id="machine-name-options">{activeMachines.map(machine => <option key={machine.id} value={`${machine.name} - ${machine.displayName || machine.machineNumber}`} />)}</datalist></Field>
+          <Field label="Machine"><input list="machine-name-options" value={form.machineSearch} placeholder="Search or select machine" required onChange={e => { const value = e.target.value; const normalized = value.trim().toLowerCase(); const match = uniqueActiveMachines.find(m => m.name.toLowerCase() === normalized || (m.displayName || '').toLowerCase() === normalized || `${m.name} - ${m.displayName || m.machineNumber}`.toLowerCase() === normalized); setForm(current => ({ ...current, machineSearch: value, machine: match?.id || '', production: match?.machineNumber || '', partNumber: match?.serialNumber || '' })); }} /><datalist id="machine-name-options">{uniqueActiveMachines.map(machine => <option key={machine.id} value={`${machine.name} - ${machine.displayName || machine.machineNumber}`} />)}</datalist></Field>
           <Field label="Machine Number"><input value={form.production} onChange={e => setForm({ ...form, production: e.target.value })} placeholder="Auto-filled from machine" required /></Field>
           <Field label="Part Number"><input value={form.partNumber} onChange={e => setForm({ ...form, partNumber: e.target.value })} placeholder="Auto-filled from machine" required /></Field>
           <Field label="Batch Quantity"><input type="number" min="1" step="1" value={form.batchQty} onChange={e => setForm({ ...form, batchQty: e.target.value })} placeholder="Enter batch quantity" required /></Field>
@@ -1674,6 +1686,73 @@ useEffect(() => {
     );
   }, [entries, filterDate, filterShift, filterMachine])
 
+  // Export only the Supervisor Production Entries currently visible under the Manager filters.
+  // SpreadsheetML is an Excel-readable workbook format and avoids adding a new dependency.
+  const downloadSupervisorEntriesExcel = () => {
+    const xmlEscape = (value: unknown) => String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+
+    const dateLabel = filterDate ? filterDate.split('-').reverse().join('-') : 'All_Dates';
+    const headers = [
+      'Production Date', 'Shift', 'Employee Name', 'Machine', 'Machine Number',
+      'Part Number', 'Target', 'Actual', 'Good Qty', 'Rejected', 'Achievement',
+      'Shortfall', 'Shortfall Reason', 'Rejection Reason',
+    ];
+
+    const headerCells = headers.map((header) =>
+      `<Cell ss:StyleID="Header"><Data ss:Type="String">${xmlEscape(header)}</Data></Cell>`
+    ).join('');
+
+    const dataRows = filtered.map((entry) => {
+      const matchedMachine = machines.find((machine) => machine.id === entry.machine);
+      const achievement = entry.target ? Math.round(entry.actual / entry.target * 100) : 0;
+      const shortfall = Math.max(0, (entry.target ?? 0) - entry.actual);
+      const values: Array<{ value: unknown; type: 'String' | 'Number' }> = [
+        { value: entry.date ? entry.date.split('-').reverse().join('-') : '', type: 'String' },
+        { value: entry.shift || '—', type: 'String' },
+        { value: entry.employeeName || '—', type: 'String' },
+        { value: matchedMachine?.name || entry.machine || '—', type: 'String' },
+        { value: entry.machineNumber || matchedMachine?.machineNumber || '—', type: 'String' },
+        { value: entry.partNumber || entry.product || matchedMachine?.serialNumber || '—', type: 'String' },
+        { value: Number(entry.target || 0), type: 'Number' },
+        { value: Number(entry.actual || 0), type: 'Number' },
+        { value: Number(entry.good || 0), type: 'Number' },
+        { value: Number(entry.rejected || 0), type: 'Number' },
+        { value: `${achievement}%`, type: 'String' },
+        { value: shortfall, type: 'Number' },
+        { value: entry.target > entry.actual ? (entry.shortfallReason || '—') : '—', type: 'String' },
+        { value: entry.rejected > 0 ? (entry.rejectionReason || '—') : '—', type: 'String' },
+      ];
+      return `<Row>${values.map(({ value, type }) =>
+        `<Cell><Data ss:Type="${type}">${xmlEscape(value)}</Data></Cell>`
+      ).join('')}</Row>`;
+    }).join('');
+
+    const workbook = `<?xml version="1.0"?>
+<?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet"
+ xmlns:o="urn:schemas-microsoft-com:office:office"
+ xmlns:x="urn:schemas-microsoft-com:office:excel"
+ xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+ <Styles><Style ss:ID="Header"><Font ss:Bold="1"/><Interior ss:Color="#DCEAF7" ss:Pattern="Solid"/></Style></Styles>
+ <Worksheet ss:Name="Supervisor Entries"><Table><Row>${headerCells}</Row>${dataRows}</Table></Worksheet>
+</Workbook>`;
+
+    const blob = new Blob([workbook], { type: 'application/vnd.ms-excel;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `Supervisor_Production_Entries_${dateLabel}.xls`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const backendProblemRows = problemLogEntries.map((problem) => {
     const entry = {
       date: problem.productionDate,
@@ -2342,7 +2421,7 @@ const pageTitle =
 </> : <>{managerPage === 'dashboard' ? <><section className="filter-bar"><label>Date<input type="date" value={filterDate} onChange={(e) => setFilterDate(e.target.value)} /></label><label>Shift<select value={filterShift} onChange={(e) => setFilterShift(e.target.value)}><option>All shifts</option><option>Morning</option><option>Evening</option><option>Night</option></select></label><label>Machine<select value={filterMachine} onChange={(e) => setFilterMachine(e.target.value)}><option>All machines</option>{Array.from(new Set([...machines.map((m) => m.id), ...entries.map((e) => e.machine)])).map((m) => <option key={m}>{m}</option>)}</select></label></section><section className="kpi-grid">{managerKpis.map((item) => <article className="kpi-card" key={item.label} style={{
   backgroundColor: ({ blue: '#EAF3FF', navy: '#EEF1F5', green: '#E9F7EF', red: '#FDEDEC', purple: '#F2EDFC', amber: '#FFF5E5' } as Record<string, string>)[item.color] || '#FFFFFF',
   borderColor: ({ blue: '#CFE2FA', navy: '#D9E0E8', green: '#CDEBD8', red: '#F5D0CE', purple: '#E2D6F5', amber: '#F5E2BE' } as Record<string, string>)[item.color] || '#E5E7EB',
-}}><span className={`kpi-dot ${item.color}`} /><small>{item.label}</small><strong>{item.value}</strong><span>{item.meta}</span></article>)}</section><section className="surface records-surface manager-table"><div className="section-heading"><div><span className="section-index">01</span><div><h2>Supervisor Production Entries</h2><p>Production records submitted by supervisors</p></div></div><span className="result-count">{filtered.length} MACHINES / RECORDS</span></div><div className="table-wrap"><table><thead><tr><th>Shift</th><th>Employee Name</th><th>Machine</th><th>Machine Number</th><th>Part Number</th><th>Target</th><th>Actual</th><th>Good Qty.</th><th>Rejected</th><th>Achievement</th><th>Shortfall</th><th>Shortfall Reason</th><th>Rejection Reason</th></tr></thead><tbody>{filtered.map((e, i) => { const matchedMachine = machines.find((machine) => machine.id === e.machine); return <tr key={`${e.machine}-${i}`}><td>{e.shift || '—'}</td><td>{e.employeeName || '—'}</td><td><b className="machine-name">{icon('gear')}{matchedMachine?.name || e.machine}</b></td><td>{e.machineNumber || matchedMachine?.machineNumber || '—'}</td><td>{e.partNumber || e.product || matchedMachine?.serialNumber || '—'}</td><td>{e.target}</td><td>{e.actual}</td><td className="good-cell">{e.good}</td><td className={e.rejected ? 'reject-cell' : ''}>{e.rejected}</td><td><span className="achievement">{e.target ? Math.round(e.actual / e.target * 100) : 0}%</span></td><td>{Math.max(0, (e.target ?? 0) - e.actual)}</td><td>{e.target > e.actual ? (e.shortfallReason || '—') : '—'}</td><td>{e.rejected > 0 ? (e.rejectionReason || '—') : '—'}</td></tr>})}</tbody></table>{filtered.length === 0 && <div className="empty-state">No production records match these filters.</div>}</div></section><section className="surface records-surface manager-table"><div className="section-heading"><div><span className="section-index">02</span><div><h2>Production Problem Log</h2><p>{visibleProblemRows.length} problems match these filters</p></div></div></div><div className="manager-table-tools"><label>Production Date<input type="date" value={problemDateFilter} onChange={(event) => setProblemDateFilter(event.target.value)} /></label><label>Machine<select value={problemMachineFilter} onChange={(event) => setProblemMachineFilter(event.target.value)}><option>All machines</option>{problemMachineOptions.map((machine) => <option key={machine} value={machine}>{machine}</option>)}</select></label><label>Shift<select value={problemShiftFilter} onChange={(event) => setProblemShiftFilter(event.target.value)}><option>All shifts</option>{problemShiftOptions.map((shift) => <option key={shift} value={shift}>{shift}</option>)}</select></label><label>Status<select value={problemStatusFilter} onChange={(event) => setProblemStatusFilter(event.target.value as 'All' | ProblemStatus)}><option>All</option><option>Pending</option><option>In Progress</option><option>Resolved</option></select></label><input aria-label="Search machine ID, name, or shortfall reason" placeholder="Search machine or reason" value={problemSearch} onChange={(event) => setProblemSearch(event.target.value)} /><button className="secondary-button" type="button" onClick={() => { setProblemDateFilter(todayDate()); setProblemMachineFilter('All machines'); setProblemShiftFilter('All shifts'); setProblemStatusFilter('All'); setProblemSearch('') }}>Clear Filters</button></div><section className="kpi-grid"><article className="kpi-card"><small>Pending problems</small><strong>{problemStatusCounts.Pending}</strong></article><article className="kpi-card"><small>In Progress problems</small><strong>{problemStatusCounts['In Progress']}</strong></article><article className="kpi-card"><small>Resolved problems</small><strong>{problemStatusCounts.Resolved}</strong></article></section><div className="table-wrap"><table><thead><tr><th>Production Date</th><th>Shift</th><th>Machine</th><th>Shortfall Reason</th><th>Status</th></tr></thead><tbody>{visibleProblemRows.map(({ entry, key, status }) => <tr key={key}><td>{entry.date}</td><td>{entry.shift}</td><td><b>{entry.machine}</b></td><td>{entry.shortfallReason}</td><td><select aria-label={`Problem status for ${entry.machine} on ${entry.date}`} value={status} onChange={async (event) => {
+}}><span className={`kpi-dot ${item.color}`} /><small>{item.label}</small><strong>{item.value}</strong><span>{item.meta}</span></article>)}</section><section className="surface records-surface manager-table"><div className="section-heading"><div><span className="section-index">01</span><div><h2>Supervisor Production Entries</h2><p>Production records submitted by supervisors</p></div></div><div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}><span className="result-count">{filtered.length} MACHINES / RECORDS</span><button className="secondary-button" type="button" onClick={downloadSupervisorEntriesExcel} disabled={filtered.length === 0}>Download Excel</button></div></div><div className="table-wrap"><table><thead><tr><th>Shift</th><th>Employee Name</th><th>Machine</th><th>Machine Number</th><th>Part Number</th><th>Target</th><th>Actual</th><th>Good Qty.</th><th>Rejected</th><th>Achievement</th><th>Shortfall</th><th>Shortfall Reason</th><th>Rejection Reason</th></tr></thead><tbody>{filtered.map((e, i) => { const matchedMachine = machines.find((machine) => machine.id === e.machine); return <tr key={`${e.machine}-${i}`}><td>{e.shift || '—'}</td><td>{e.employeeName || '—'}</td><td><b className="machine-name">{icon('gear')}{matchedMachine?.name || e.machine}</b></td><td>{e.machineNumber || matchedMachine?.machineNumber || '—'}</td><td>{e.partNumber || e.product || matchedMachine?.serialNumber || '—'}</td><td>{e.target}</td><td>{e.actual}</td><td className="good-cell">{e.good}</td><td className={e.rejected ? 'reject-cell' : ''}>{e.rejected}</td><td><span className="achievement">{e.target ? Math.round(e.actual / e.target * 100) : 0}%</span></td><td>{Math.max(0, (e.target ?? 0) - e.actual)}</td><td>{e.target > e.actual ? (e.shortfallReason || '—') : '—'}</td><td>{e.rejected > 0 ? (e.rejectionReason || '—') : '—'}</td></tr>})}</tbody></table>{filtered.length === 0 && <div className="empty-state">No production records match these filters.</div>}</div></section><section className="surface records-surface manager-table"><div className="section-heading"><div><span className="section-index">02</span><div><h2>Production Problem Log</h2><p>{visibleProblemRows.length} problems match these filters</p></div></div></div><div className="manager-table-tools"><label>Production Date<input type="date" value={problemDateFilter} onChange={(event) => setProblemDateFilter(event.target.value)} /></label><label>Machine<select value={problemMachineFilter} onChange={(event) => setProblemMachineFilter(event.target.value)}><option>All machines</option>{problemMachineOptions.map((machine) => <option key={machine} value={machine}>{machine}</option>)}</select></label><label>Shift<select value={problemShiftFilter} onChange={(event) => setProblemShiftFilter(event.target.value)}><option>All shifts</option>{problemShiftOptions.map((shift) => <option key={shift} value={shift}>{shift}</option>)}</select></label><label>Status<select value={problemStatusFilter} onChange={(event) => setProblemStatusFilter(event.target.value as 'All' | ProblemStatus)}><option>All</option><option>Pending</option><option>In Progress</option><option>Resolved</option></select></label><input aria-label="Search machine ID, name, or shortfall reason" placeholder="Search machine or reason" value={problemSearch} onChange={(event) => setProblemSearch(event.target.value)} /><button className="secondary-button" type="button" onClick={() => { setProblemDateFilter(todayDate()); setProblemMachineFilter('All machines'); setProblemShiftFilter('All shifts'); setProblemStatusFilter('All'); setProblemSearch('') }}>Clear Filters</button></div><section className="kpi-grid"><article className="kpi-card"><small>Pending problems</small><strong>{problemStatusCounts.Pending}</strong></article><article className="kpi-card"><small>In Progress problems</small><strong>{problemStatusCounts['In Progress']}</strong></article><article className="kpi-card"><small>Resolved problems</small><strong>{problemStatusCounts.Resolved}</strong></article></section><div className="table-wrap"><table><thead><tr><th>Production Date</th><th>Shift</th><th>Machine</th><th>Shortfall Reason</th><th>Status</th></tr></thead><tbody>{visibleProblemRows.map(({ entry, key, status }) => <tr key={key}><td>{entry.date}</td><td>{entry.shift}</td><td><b>{entry.machine}</b></td><td>{entry.shortfallReason}</td><td><select aria-label={`Problem status for ${entry.machine} on ${entry.date}`} value={status} onChange={async (event) => {
   const newStatus = event.target.value as ProblemStatus;
   setProblemStatuses((current) => ({ ...current, [key]: newStatus }));
   try {
